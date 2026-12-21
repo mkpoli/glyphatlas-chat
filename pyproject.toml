@@ -1,0 +1,16 @@
+[project]
+name = "glyphatlas-chat"
+version = "0.1.0"
+description = "Matrix web client (chat.glyphatlas.org) and server maintenance scripts for matrix.glyphatlas.org"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["server"]
+python_files = ["test_*.py"]
