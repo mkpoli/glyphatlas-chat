@@ -14,3 +14,6 @@ rm -rf dist && mkdir dist
 tar xzf ".cache/$tarball" -C dist --strip-components=1
 cp config.json dist/config.json
 cp static/* dist/
+# Before Element's own bundle, so a page that has to reload does so at once.
+sed -i 's|<head>|<head>\n    <script src="ensure-service-worker.js"></script>|' dist/index.html
+[[ "$(<dist/index.html)" == *ensure-service-worker.js* ]]
