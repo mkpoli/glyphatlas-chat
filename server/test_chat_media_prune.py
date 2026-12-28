@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -238,9 +239,52 @@ def test_kept_uploads_are_read_again_only_after_some_days(prune, monkeypatch):
     now = time.time()
     assert prune.read_pointed_at({"a", "gone"}, state, "t", now) == 1
     assert prune.read_pointed_at({"a", "gone"}, state, "t", now + DAY) == 1
-    assert read == ["a", "gone"]
+    assert read == ["a", "gone", "gone"], "one that was gone is asked for again, since it may be back"
     assert prune.read_pointed_at({"a"}, state, "t", now + 21 * DAY) == 0
-    assert read == ["a", "gone", "a"]
+    assert read == ["a", "gone", "gone", "a"]
+
+
+def test_one_unreadable_upload_stops_the_removal_and_loses_no_progress(prune, monkeypatch):
+    prune.ARCHIVED_UNTIL.write_text(str(int(time.time())))
+    old = put(prune, "old", age_days=40, read_days=35)
+    listed(prune, "stickers", "mxc://glyphatlas.org/a mxc://glyphatlas.org/broken mxc://glyphatlas.org/c")
+
+    def read_media(ids, token, thumbnails=None):
+        if "broken" in ids:
+            raise OSError("502")
+        return 0
+
+    monkeypatch.setattr(prune, "read_media", read_media)
+    with pytest.raises(RuntimeError, match="broken"):
+        run(prune, monkeypatch)
+    assert old.exists() and set(json.loads(prune.POINTED_AT.read_text())["read"]) == {"a", "c"}
+
+
+def test_seeding_forgets_when_uploads_were_read(prune, monkeypatch):
+    prune.save_state({"read": {"a": 1}, "media": ["a"]})
+    assert run(prune, monkeypatch, "--seed-last-read", "5") == 0
+    assert prune.load_state() == {"media": ["a"]}
+
+
+def test_the_database_of_another_account_is_read_by_that_account(prune, monkeypatch):
+    asked = {}
+
+    def child(command, **options):
+        asked.update(options, command=command)
+        return subprocess.CompletedProcess(command, 0, stdout='["pic"]')
+
+    monkeypatch.setattr(prune.os, "getuid", lambda: 0 if os.stat(prune.BOT_DB).st_uid else 1)
+    monkeypatch.setattr(prune.subprocess, "run", child)
+    assert prune.bot_media_as_owner({ev("a")}, 5.0) == {"pic"}
+    assert asked["user"] == os.stat(prune.BOT_DB).st_uid and asked["umask"] == 0o077
+    assert json.loads(asked["env"]["CHAT_MEDIA_PRUNE"]) == [[ev("a")], 5.0]
+
+
+def test_the_child_prints_the_uploads(prune, monkeypatch, capsys):
+    post(prune, "a", days=40, media="pic")
+    monkeypatch.setenv("CHAT_MEDIA_PRUNE", json.dumps([[ev("a")], time.time()]))
+    assert run(prune, monkeypatch, "--bot-media") == 0
+    assert json.loads(capsys.readouterr().out) == ["pic"]
 
 
 def test_removes_nothing_when_what_is_pointed_at_cannot_be_read(prune, monkeypatch):
@@ -253,7 +297,7 @@ def test_removes_nothing_when_what_is_pointed_at_cannot_be_read(prune, monkeypat
     monkeypatch.setattr(prune, "issue_points", unreachable)
     with pytest.raises(OSError):
         run(prune, monkeypatch)
-    assert old.exists() and not prune.POINTED_AT.exists()
+    assert old.exists()
 
 
 def test_a_dry_run_leaves_no_state_and_a_run_does(prune, monkeypatch, capsys):

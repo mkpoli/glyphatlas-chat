@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -156,33 +157,73 @@ def media_of(db: sqlite3.Connection, events: set[str]) -> set[str]:
     return media
 
 
-def pointed_at(state: dict, now: float) -> set[str]:
-    """Every upload that an issue, a list of the bot or an open conversation still points at."""
-    media, events = issue_points(state, GITHUB_TOKEN.read_text().strip())
+def bot_media(events: set[str], now: float) -> set[str]:
+    """The uploads behind the bot's lists, the given messages and the open conversations."""
     db = sqlite3.connect(f"file:{BOT_DB}?mode=ro", uri=True, timeout=30)
     try:
-        listed = bot_points(db)
+        media, listed = bot_points(db)
         answered = {reply for reply, in db.execute("SELECT reply_to FROM events WHERE ts>=? AND reply_to!=''",
                                                    (int((now - RETAIN_DAYS * DAY) * 1000),))}
-        return media | listed[0] | media_of(db, events | listed[1] | answered)
+        return media | media_of(db, events | listed | answered)
     finally:
         db.close()
 
 
+def bot_media_as_owner(events: set[str], now: float) -> set[str]:
+    """The same, read by the account the database belongs to. SQLite may create its side files while reading, and files
+    of root would keep the bot from writing."""
+    owner = BOT_DB.stat()
+    if owner.st_uid == os.getuid():
+        return bot_media(events, now)
+    done = subprocess.run([sys.executable, "-B", "-", "--bot-media"], user=owner.st_uid, group=owner.st_gid, extra_groups=[],
+                          umask=0o077, cwd="/", env={"PATH": "/usr/bin:/bin", "CHAT_MEDIA_PRUNE": json.dumps([sorted(events), now])},
+                          input=Path(__file__).read_text(), capture_output=True, text=True, timeout=300, check=True)
+    return set(json.loads(done.stdout))
+
+
+def pointed_at(state: dict, now: float) -> set[str]:
+    """Every upload that an issue, a list of the bot or an open conversation still points at."""
+    media, events = issue_points(state, GITHUB_TOKEN.read_text().strip())
+    return media | bot_media_as_owner(events, now)
+
+
 def read_pointed_at(media_ids: set[str], state: dict, token: str, now: float) -> int:
-    """Read the uploads not read here for REREAD_DAYS. Returns how many the homeserver no longer has."""
-    before = state.get("read", {})
-    read = {one: at for one, at in before.items() if one in media_ids}
+    """Read the uploads not read here for REREAD_DAYS, and those that were gone, since one may have been put back.
+    Returns how many the homeserver does not have. A failure is raised after the others are read."""
+    read = {one: at for one, at in state.get("read", {}).items() if one in media_ids}
     gone = set(state.get("gone", ())) & media_ids
+    state["read"] = read
+    failed: list[str] = []
     for media_id in sorted(media_ids):
-        if now - read.get(media_id, 0) < REREAD_DAYS * DAY:
+        if media_id not in gone and now - read.get(media_id, 0) < REREAD_DAYS * DAY:
+            continue
+        try:
+            missing = read_media({media_id}, token, thumbnails=())
+        except OSError as error:
+            failed.append(f"{media_id} ({error})")
+            if len(failed) == 5:
+                break
             continue
         gone.discard(media_id)
-        if read_media({media_id}, token, thumbnails=()):
+        if missing:
             gone.add(media_id)
-        read[media_id] = int(now)
-    state.update(read=read, gone=sorted(gone))
+            read.pop(media_id, None)
+        else:
+            read[media_id] = int(now)
+    state["gone"] = sorted(gone)
+    if failed:
+        raise RuntimeError(f"uploads in use could not be read, nothing removed: {', '.join(failed)}")
     return len(gone)
+
+
+def load_state() -> dict:
+    return json.loads(POINTED_AT.read_text()) if POINTED_AT.exists() else {}
+
+
+def save_state(state: dict) -> None:
+    part = POINTED_AT.with_suffix(".part")
+    part.write_text(json.dumps(state))
+    part.replace(POINTED_AT)
 
 
 def read_media(media_ids: set[str], token: str, thumbnails: tuple | None = None) -> int:
@@ -222,15 +263,25 @@ def seed_last_read(days: int, now: float) -> int:
         st = entry.stat(follow_symlinks=False)
         os.utime(entry.path, ns=(int(min(max(st.st_mtime, floor), now) * 1e9), st.st_mtime_ns))
         changed += 1
+    state = load_state()
+    if state.pop("read", None):
+        # Those times no longer say how long a file still stays.
+        save_state(state)
     return changed
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bot-media", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--seed-last-read", type=int, metavar="DAYS")
     opts = parser.parse_args()
     now = time.time()
+
+    if opts.bot_media:
+        events, then = json.loads(os.environ["CHAT_MEDIA_PRUNE"])
+        print(json.dumps(sorted(bot_media(set(events), then))))
+        return 0
 
     if opts.seed_last_read is not None:
         if not 0 < opts.seed_last_read <= RETAIN_DAYS:
@@ -248,13 +299,14 @@ def main() -> int:
     token = TOKEN.read_text().strip()
     in_use = state_media(token)
     missing = read_media(in_use, token)
-    state = json.loads(POINTED_AT.read_text()) if POINTED_AT.exists() else {}
-    pointed = pointed_at(state, now)
-    gone = read_pointed_at(pointed, state, token, now)
-    if not opts.dry_run:
-        part = POINTED_AT.with_suffix(".part")
-        part.write_text(json.dumps(state))
-        part.replace(POINTED_AT)
+    state = load_state()
+    try:
+        pointed = pointed_at(state, now)
+        gone = read_pointed_at(pointed, state, token, now)
+    finally:
+        # What was read counts also when the rest fails, so the next night goes on from here.
+        if not opts.dry_run:
+            save_state(state)
 
     cutoff = now - RETAIN_DAYS * DAY
     removed = freed = kept = 0
