@@ -117,8 +117,12 @@ A failed run posts a notice to the private room 收件 · Inbox. To run one by h
 
 After the media archive, `chat-media-prune` removes an upload from the server when it is archived,
 older than 30 days, and unread for 30 days. It first reads every upload that room state points at
-(avatars, emote packs) through the homeserver, so those stay. A removed upload shows as missing in
-Matrix; QQ and Discord keep their own copies. The homeserver keeps its record of the upload, so
+(avatars, emote packs) through the homeserver, so those stay. Every 20 days it also reads what a public
+issue links, what the bot's lists and stickers name, and what somebody replied to in the last 30 days;
+`/var/lib/chat-backup/pointed-at.json` holds what it found. When GitHub or the bot's database cannot be
+read, nothing is removed that night. `chat-media-prune --dry-run` prints the numbers.
+
+A removed upload shows as missing in Matrix; QQ and Discord keep their own copies. The homeserver keeps its record of the upload, so
 putting the file back restores it: find the archive whose `files.txt` names it, then
 
 ```sh
