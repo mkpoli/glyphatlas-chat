@@ -1,0 +1,23 @@
+[Unit]
+Description=On-demand Backblaze B2 cold-store fallback proxy for Matrix media
+After=network-online.target continuwuity.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=continuwuity
+Group=continuwuity
+EnvironmentFile=-/etc/chat-media-b2.env
+ExecStart=/usr/bin/python3 /usr/local/sbin/chat-media-proxy --host 127.0.0.1 --port 6168
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/continuwuity/db/media
+ReadOnlyPaths=/var/lib/chat-backup
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

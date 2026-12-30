@@ -24,9 +24,22 @@ def prune(tmp_path, monkeypatch):
     token.write_text("secret\n")
     monkeypatch.setattr(module, "MEDIA", media)
     monkeypatch.setattr(module, "ARCHIVED_UNTIL", tmp_path / "archived-until")
+    monkeypatch.setattr(module, "INDEX_DB", tmp_path / "index.sqlite3")
+    monkeypatch.setattr(module, "FISH_DB", tmp_path / "missing-fish.sqlite3")
+    monkeypatch.setattr(module, "B2_ENV", tmp_path / "missing-b2.env")
     monkeypatch.setattr(module, "TOKEN", token)
     monkeypatch.setattr(module, "state_media", lambda token: {"avatar"})
     monkeypatch.setattr(module, "read_media", lambda ids, token: 0)
+
+    class _NoopB2:
+        def exists(self, rel: str) -> bool:
+            return True
+
+        def put_file(self, rel: str, src: Path) -> None:
+            pass
+
+    monkeypatch.setattr(module.b2_s3, "load_b2_env", lambda path: object())
+    monkeypatch.setattr(module.b2_s3, "B2Client", lambda cfg: _NoopB2())
     return module
 
 
@@ -135,3 +148,67 @@ def test_reading_in_use_uploads_tolerates_only_a_gone_upload_and_a_refused_thumb
         monkeypatch.setattr(prune, "request", answer({fragment: status}))
         with pytest.raises(urllib.error.HTTPError):
             prune.read_media({"x"}, "t")
+
+
+def test_spares_stickers_issue_pictures_and_active_threads(prune, tmp_path):
+    import sqlite3
+
+    db = tmp_path / "fish.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE stickers(name TEXT, sha256 TEXT, mxc TEXT, size INT)")
+    con.execute("CREATE TABLE events(event_id TEXT, room_id TEXT, sender TEXT, ts INT, body TEXT, msgtype TEXT, backfilled INT, media TEXT, reply_to TEXT)")
+    con.execute("CREATE TABLE issues(repo TEXT, number INT, title TEXT, url TEXT, room_id TEXT, event_id TEXT, created_at INT)")
+    con.execute("CREATE TABLE picture_places(event_id TEXT, room_id TEXT, ts INT, media TEXT, items TEXT)")
+
+    now_ms = int(time.time() * 1000)
+    old_ms = now_ms - 45 * DAY * 1000
+    cutoff_ms = now_ms - 30 * DAY * 1000
+
+    con.execute("INSERT INTO stickers VALUES('yay', 'h', 'mxc://glyphatlas.org/StickerPack1', 10)")
+    con.execute("INSERT INTO events VALUES('$stk', '!r', '@u', ?, 's', 'm.sticker', 0, 'mxc://glyphatlas.org/StickerEv1', NULL)", (old_ms,))
+    con.execute("INSERT INTO events VALUES('$iss_pic', '!r', '@u', ?, 'p', 'm.image', 0, 'mxc://glyphatlas.org/IssuePic1', NULL)", (old_ms,))
+    con.execute("INSERT INTO events VALUES('$iss_txt', '!r', '@u', ?, 'file issue', 'm.text', 0, NULL, NULL)", (old_ms + 60_000,))
+    con.execute("INSERT INTO issues VALUES('mkpoli/fish-bot', 1, 't', 'u', '!r', '$iss_txt', ?)", (old_ms + 60_000,))
+    con.execute("INSERT INTO events VALUES('$thr_pic', '!r', '@u', ?, 'p', 'm.image', 0, 'mxc://glyphatlas.org/ActiveThread1', NULL)", (old_ms,))
+    con.execute("INSERT INTO events VALUES('$thr_rep', '!r', '@v', ?, 'bump', 'm.text', 0, NULL, '$thr_pic')", (now_ms - 2 * DAY * 1000,))
+    con.execute("INSERT INTO events VALUES('$cold_pic', '!r', '@u', ?, 'p', 'm.image', 0, 'mxc://glyphatlas.org/ColdPic1', NULL)", (old_ms - 3600_000,))
+    con.execute("INSERT INTO picture_places VALUES('$pp', '!r', ?, 'mxc://glyphatlas.org/PicPlace1', '[]')", (old_ms,))
+    con.commit()
+    con.close()
+
+    spared = prune.fish_bot_spared_media(db, cutoff_ms)
+    assert spared == {"StickerPack1", "StickerEv1", "IssuePic1", "ActiveThread1", "PicPlace1"}
+    assert "ColdPic1" not in spared
+
+
+def test_offloads_to_b2_before_unlinking_and_keeps_on_b2_error(prune, monkeypatch):
+    now = time.time()
+    prune.ARCHIVED_UNTIL.write_text(str(int(now)))
+    ok_file = put(prune, "blob_ok", age_days=40, read_days=35)
+    fail_file = put(prune, "blob_fail", age_days=40, read_days=35)
+
+    uploaded: list[str] = []
+
+    class FakeClient:
+        def exists(self, rel: str) -> bool:
+            return False
+
+        def put_file(self, rel: str, src: Path) -> None:
+            if "blob_fail" in rel:
+                raise RuntimeError("b2 timeout")
+            uploaded.append(rel)
+
+    monkeypatch.setattr(prune.b2_s3, "load_b2_env", lambda path: object())
+    monkeypatch.setattr(prune.b2_s3, "B2Client", lambda cfg: FakeClient())
+    assert run(prune, monkeypatch) == 0
+    assert uploaded == ["blobs/blob_ok"]
+    assert not ok_file.exists()
+    assert fail_file.exists()
+
+
+def test_fails_closed_without_b2_credentials(prune, monkeypatch):
+    prune.ARCHIVED_UNTIL.write_text(str(int(time.time())))
+    old = put(prune, "old", age_days=40, read_days=35)
+    monkeypatch.setattr(prune.b2_s3, "load_b2_env", lambda path: None)
+    assert run(prune, monkeypatch) == 1
+    assert old.exists()
