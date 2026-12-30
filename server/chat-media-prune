@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""Remove old uploads from the homeserver's disk once they are archived in R2.
+"""Offload old uploads to Backblaze B2 cold-store and remove them from the homeserver's disk.
 
-An upload is removed when all of these hold:
+An upload is removed locally when all of these hold:
 - it is in a media archive (written before /var/lib/chat-backup/media-archived-until);
 - it is older than RETAIN_DAYS;
-- nothing has read it for RETAIN_DAYS.
+- nothing has read it for RETAIN_DAYS;
+- when Backblaze B2 cold-store is configured (/etc/chat-media-b2.env), the blob is confirmed in B2.
 
-Uploads that the state of a room the bot account is in points at (avatars of people and rooms, room
-emote packs) are read here first with their thumbnails, so they count as in use and stay. Emote packs
-kept in a person's own account are not seen and last only while clients keep reading them. A removed upload shows as missing in Matrix; the homeserver's record
-of it stays, so copying the file back from its archive restores it.
+Spared locally (read through the homeserver first so their atime stays fresh):
+- uploads referenced by any joined room's state (avatars of people and rooms, room emote packs);
+- stickers (fish-bot sticker table + m.sticker events);
+- issue-linked pictures (events referenced by issues, replied to by issues, posted by the same
+  sender within 10 minutes of an issue event, and picture_places);
+- active-thread pictures (media events that received a reply within RETAIN_DAYS).
 
-`chat-media-prune --dry-run` reports without removing. `chat-media-prune --seed-last-read DAYS` is run
-once when pruning starts on a server whose backups used to read every upload nightly: it marks every
-upload as last read no later than RETAIN_DAYS - DAYS ago, so old ones go after DAYS unless read again.
+A removed upload is restored transparently on demand from Backblaze B2 by chat-media-proxy.
 Installed as /usr/local/sbin/chat-media-prune and run by chat-backup.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
+import sqlite3
+import struct
 import sys
 import time
 import urllib.error
@@ -30,18 +35,43 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import b2_s3  # noqa: E402
+
 MEDIA = Path("/var/lib/continuwuity/db/media")
 ARCHIVED_UNTIL = Path("/var/lib/chat-backup/media-archived-until")
+INDEX_DB = Path("/var/lib/chat-backup/media-index.sqlite3")
+FISH_DB = Path("/var/lib/fish-bot/chat.sqlite3")
+B2_ENV = Path("/etc/chat-media-b2.env")
 TOKEN = Path("/etc/fish-bot/matrix-token")
 HOMESERVER = "http://127.0.0.1:6167"
+PROXY_HOMESERVER = "http://127.0.0.1:6168"
 SERVER_NAME = "glyphatlas.org"
 RETAIN_DAYS = 30
+ISSUE_WINDOW_MS = 10 * 60 * 1000
 DAY = 86400
 
+_MXC_RE = re.compile(r"mxc://" + re.escape(SERVER_NAME) + r"/([A-Za-z0-9_-]+)")
 
-def request(path: str, token: str, *, timeout: float = 60.0):
-    req = urllib.request.Request(HOMESERVER + path, headers={"Authorization": f"Bearer {token}"})
+
+def request(path: str, token: str, *, timeout: float = 60.0, base: str = HOMESERVER):
+    req = urllib.request.Request(base + path, headers={"Authorization": f"Bearer {token}"})
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def continuwuity_blob_sha(media_id: str, content_disposition: str, content_type: str,
+                          *, width: int = 0, height: int = 0, server_name: str = SERVER_NAME) -> str:
+    """Compute Continuwuity's base64url(SHA-256) filename for a local media blob."""
+    raw = (
+        f"mxc://{server_name}/{media_id}".encode("utf-8")
+        + b"\xff"
+        + struct.pack(">II", width, height)
+        + b"\xff"
+        + content_disposition.encode("utf-8")
+        + b"\xff"
+        + content_type.encode("utf-8")
+    )
+    return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=")
 
 
 def state_media(token: str) -> set[str]:
@@ -50,12 +80,124 @@ def state_media(token: str) -> set[str]:
         rooms = json.load(resp)["joined_rooms"]
     if not rooms:
         raise RuntimeError("the account is in no room, so nothing in use can be told apart")
-    pattern = re.compile(r"mxc://" + re.escape(SERVER_NAME) + r"/([A-Za-z0-9_-]+)")
     found: set[str] = set()
     for room in rooms:
         with request(f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/state", token) as resp:
-            found.update(pattern.findall(resp.read().decode("utf-8", errors="replace")))
+            found.update(_MXC_RE.findall(resp.read().decode("utf-8", errors="replace")))
     return found
+
+
+def _extract_ids(values) -> set[str]:
+    found: set[str] = set()
+    for val in values:
+        if isinstance(val, str):
+            found.update(_MXC_RE.findall(val))
+    return found
+
+
+def fish_bot_spared_media(fish_db: Path, cutoff_ms: int) -> set[str]:
+    """Media IDs spared locally: stickers, issue-linked pictures, picture_places, and active-thread pictures."""
+    if not fish_db.exists():
+        return set()
+    con = sqlite3.connect(f"file:{fish_db}?mode=ro", uri=True, timeout=10.0)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        spared: set[str] = set()
+        # 1. Stickers (bot sticker pack + all m.sticker events).
+        if "stickers" in tables:
+            spared |= _extract_ids(r[0] for r in con.execute("SELECT mxc FROM stickers WHERE mxc IS NOT NULL"))
+        if "events" in tables:
+            spared |= _extract_ids(
+                r[0] for r in con.execute("SELECT media FROM events WHERE msgtype='m.sticker' AND media IS NOT NULL")
+            )
+            # 2. Active-thread pictures: media events that received any reply within RETAIN_DAYS.
+            spared |= _extract_ids(
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT p.media FROM events p "
+                    "JOIN events r ON r.reply_to = p.event_id "
+                    "WHERE p.media IS NOT NULL AND r.ts >= ?",
+                    (cutoff_ms,),
+                )
+            )
+        # 3. Issue-linked pictures: direct event, replied-to parent, or same-sender/room within +-10m.
+        if "issues" in tables and "events" in tables:
+            spared |= _extract_ids(
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT e.media FROM events e "
+                    "JOIN issues i ON e.event_id = i.event_id "
+                    "WHERE e.media IS NOT NULL"
+                )
+            )
+            spared |= _extract_ids(
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT p.media FROM events p "
+                    "JOIN events e ON e.reply_to = p.event_id "
+                    "JOIN issues i ON e.event_id = i.event_id "
+                    "WHERE p.media IS NOT NULL"
+                )
+            )
+            spared |= _extract_ids(
+                r[0]
+                for r in con.execute(
+                    "SELECT DISTINCT m.media FROM events m "
+                    "JOIN events e ON e.room_id = m.room_id AND e.sender = m.sender "
+                    "JOIN issues i ON e.event_id = i.event_id "
+                    "WHERE m.media IS NOT NULL AND ABS(m.ts - e.ts) <= ?",
+                    (ISSUE_WINDOW_MS,),
+                )
+            )
+        if "picture_places" in tables:
+            spared |= _extract_ids(
+                r[0] for r in con.execute("SELECT media FROM picture_places WHERE media IS NOT NULL")
+            )
+        return spared
+    finally:
+        con.close()
+
+
+def sync_media_index(index_db: Path, fish_db: Path, token: str, media_dir: Path) -> int:
+    """Index any unindexed mxc://glyphatlas.org/<id> from fish-bot's DB using live Continuwuity headers."""
+    if not fish_db.exists():
+        return 0
+    index_db.parent.mkdir(parents=True, exist_ok=True)
+    idx = sqlite3.connect(index_db, timeout=10.0)
+    idx.execute(
+        "CREATE TABLE IF NOT EXISTS media_index("
+        "media_id TEXT NOT NULL, sha TEXT NOT NULL, width INTEGER NOT NULL DEFAULT 0, "
+        "height INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (media_id, width, height))"
+    )
+    known = {r[0] for r in idx.execute("SELECT media_id FROM media_index WHERE width=0 AND height=0")}
+    fcon = sqlite3.connect(f"file:{fish_db}?mode=ro", uri=True, timeout=10.0)
+    try:
+        mids = _extract_ids(r[0] for r in fcon.execute("SELECT media FROM events WHERE media IS NOT NULL"))
+        if any(r[0] == "stickers" for r in fcon.execute("SELECT name FROM sqlite_master WHERE type='table'")):
+            mids |= _extract_ids(r[0] for r in fcon.execute("SELECT mxc FROM stickers WHERE mxc IS NOT NULL"))
+    finally:
+        fcon.close()
+
+    added = 0
+    for mid in sorted(mids - known):
+        try:
+            with request(f"/_matrix/client/v1/media/download/{SERVER_NAME}/{mid}", token, timeout=15.0) as resp:
+                cd = resp.headers.get("Content-Disposition") or ""
+                ct = resp.headers.get("Content-Type") or ""
+        except urllib.error.HTTPError:
+            continue
+        except OSError:
+            break
+        sha = continuwuity_blob_sha(mid, cd, ct)
+        if (media_dir / sha).exists():
+            idx.execute(
+                "INSERT OR IGNORE INTO media_index(media_id, sha, width, height) VALUES(?, ?, 0, 0)",
+                (mid, sha),
+            )
+            added += 1
+    idx.commit()
+    idx.close()
+    return added
 
 
 # The sizes the homeserver keeps thumbnails in; clients mostly show avatars and emotes through these.
@@ -102,6 +244,15 @@ def seed_last_read(days: int, now: float) -> int:
     return changed
 
 
+def ensure_in_b2(client: b2_s3.B2Client, path: Path) -> bool:
+    """Ensure local media blob is archived in Backblaze B2 before unlinking. Returns True if newly uploaded."""
+    rel = f"blobs/{path.name}"
+    if client.exists(rel):
+        return False
+    client.put_file(rel, path)
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true")
@@ -121,19 +272,46 @@ def main() -> int:
         print("no media archive recorded yet; nothing removed")
         return 0
 
+    b2_cfg = b2_s3.load_b2_env(B2_ENV)
+    if b2_cfg is None and not opts.dry_run:
+        print("Backblaze B2 cold-store not configured; refusing to remove local media", file=sys.stderr)
+        return 1
+    b2_client = b2_s3.B2Client(b2_cfg) if b2_cfg is not None else None
+
     # Anything that cannot be checked means nothing is removed.
     token = TOKEN.read_text().strip()
-    in_use = state_media(token)
+    cutoff = now - RETAIN_DAYS * DAY
+    in_use = state_media(token) | fish_bot_spared_media(FISH_DB, int(cutoff * 1000))
     missing = read_media(in_use, token)
 
-    cutoff = now - RETAIN_DAYS * DAY
-    removed = freed = kept = 0
+    indexed = 0
+    if not opts.dry_run:
+        indexed = sync_media_index(INDEX_DB, FISH_DB, token, MEDIA)
+
+    removed = freed = kept = uploaded = b2_errors = 0
     for entry in os.scandir(MEDIA):
-        if not entry.is_file(follow_symlinks=False):
+        if not entry.is_file(follow_symlinks=False) or entry.name.startswith("."):
             continue
         st = entry.stat(follow_symlinks=False)
         if st.st_mtime < archived_until and st.st_mtime < cutoff and st.st_atime < cutoff:
             if not opts.dry_run:
+                assert b2_client is not None
+                try:
+                    if ensure_in_b2(b2_client, Path(entry.path)):
+                        uploaded += 1
+                except Exception as err:
+                    print(f"B2 offload failed for {entry.name}, keeping local copy: {err}", file=sys.stderr)
+                    b2_errors += 1
+                    kept += 1
+                    continue
+                # Re-check atime after B2 upload in case a user read the file while it was uploading.
+                try:
+                    st2 = os.stat(entry.path, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if st2.st_atime >= cutoff:
+                    kept += 1
+                    continue
                 os.unlink(entry.path)
             removed += 1
             freed += st.st_size
@@ -141,8 +319,9 @@ def main() -> int:
             kept += 1
     verb = "would remove" if opts.dry_run else "removed"
     print(
-        f"{verb} {removed} upload(s), {freed / (1 << 30):.2f} GB; kept {kept}; "
-        f"{len(in_use)} in use by room state ({missing} of them already gone)"
+        f"{verb} {removed} upload(s), {freed / (1 << 30):.2f} GB (uploaded {uploaded} to B2, "
+        f"{b2_errors} B2 errors, indexed {indexed}); kept {kept}; "
+        f"{len(in_use)} spared ({missing} of them already gone)"
     )
     return 0
 
